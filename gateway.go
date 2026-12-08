@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"regexp"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -13,10 +17,15 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/charset"
 )
 
+var connectionID atomic.Uint64
+
+const maxLoggedSQLBytes = 4096
+
 type session struct {
 	server.EmptyHandler
 	*server.InMemoryAuthenticationHandler
 	gateway   *gateway
+	logger    *slog.Logger
 	initialDB string
 	settings  sessionSettings
 	front     *server.Conn
@@ -52,7 +61,7 @@ func (s *session) bind(alias string) error {
 	}
 	b, err := s.gateway.connect(r, s.front, s.settings)
 	if err != nil {
-		log.Printf("connecting mapping %q: %v", alias, err)
+		s.logger.Warn("connecting mapping failed", "alias", alias, "err", err)
 		return mysql.NewError(mysql.ER_CONNECT_TO_FOREIGN_DATA_SOURCE, "Could not connect to the mapped database")
 	}
 	s.alias, s.back = alias, b
@@ -61,20 +70,49 @@ func (s *session) bind(alias string) error {
 
 func (g *gateway) serve(raw net.Conn) {
 	defer raw.Close()
+	started := time.Now()
+	s := &session{
+		gateway:                       g,
+		InMemoryAuthenticationHandler: g.auth,
+		logger:                        slog.With("conn", connectionID.Add(1), "remote", raw.RemoteAddr().String()),
+	}
+	var reason string
+	var disconnectErr error
+	defer func() {
+		var user string
+		if s.front != nil {
+			user = s.front.GetUser()
+		}
+		attrs := []slog.Attr{
+			slog.String("user", user),
+			slog.Duration("duration", time.Since(started)),
+			slog.String("reason", reason),
+		}
+		if s.back != nil {
+			attrs = append(attrs, slog.String("alias", s.alias))
+		}
+		if disconnectErr != nil {
+			attrs = append(attrs, slog.Any("err", disconnectErr))
+		}
+		s.logger.LogAttrs(context.Background(), slog.LevelInfo, "client disconnected", attrs...)
+	}()
 	// Isolate malformed input to this client's connection, including library decoder panics.
 	defer func() {
-		if err := recover(); err != nil {
-			log.Printf("MySQL session aborted: %v", err)
+		if recovered := recover(); recovered != nil {
+			reason, disconnectErr = "session aborted", nil
+			s.logger.Error("session aborted", "panic", recovered)
 		}
 	}()
-	s := &session{gateway: g, InMemoryAuthenticationHandler: g.auth}
 	defer func() {
 		if s.back != nil {
 			s.back.close()
 		}
 	}()
+	s.logger.Info("client connected")
 	raw.SetDeadline(time.Now().Add(connectTimeout * 2))
 	if _, err := g.server.NewCustomizedConn(raw, s, s); err != nil {
+		reason = "handshake failed"
+		s.logger.Warn("handshake failed", "err", err)
 		return
 	}
 	raw.SetDeadline(time.Time{})
@@ -90,21 +128,58 @@ func (g *gateway) serve(raw net.Conn) {
 		}
 		s.front.ResetSequence()
 		data, err := s.front.ReadPacket()
-		if err != nil || len(data) == 0 || data[0] == mysql.COM_QUIT {
+		if err != nil || len(data) == 0 {
+			if err == nil {
+				err = errors.New("empty packet")
+			}
+			reason, disconnectErr = "read error", err
+			return
+		}
+		if data[0] == mysql.COM_QUIT {
+			reason = "quit"
 			return
 		}
 		if err := s.command(data); err != nil {
+			reason, disconnectErr = "command error", err
 			return
 		}
 	}
+}
+
+func (s *session) logSQL(level slog.Level, message, command string, payload []byte) {
+	ctx := context.Background()
+	if !s.logger.Enabled(ctx, level) {
+		return
+	}
+	attrs := []slog.Attr{slog.String("alias", s.alias)}
+	if command != "" {
+		attrs = append(attrs, slog.String("cmd", command))
+	}
+	attrs = append(attrs, slog.String("sql", string(payload[:min(len(payload), maxLoggedSQLBytes)])))
+	if len(payload) > maxLoggedSQLBytes {
+		attrs = append(attrs, slog.Bool("truncated", true))
+	}
+	s.logger.LogAttrs(ctx, level, message, attrs...)
 }
 
 func (s *session) command(data []byte) error {
 	cmd, payload := data[0], data[1:]
 	var name string
 	selecting := cmd == mysql.COM_INIT_DB
-	if selecting {
+	switch cmd {
+	case mysql.COM_QUERY:
+		s.logSQL(slog.LevelDebug, "sql", "query", payload)
+	case mysql.COM_STMT_PREPARE:
+		s.logSQL(slog.LevelDebug, "sql", "prepare", payload)
+	case mysql.COM_INIT_DB:
 		name = string(payload)
+		s.logger.Debug("sql", "cmd", "init_db", "alias", s.alias, "db", name)
+	case mysql.COM_STMT_EXECUTE:
+		if len(payload) >= 4 {
+			s.logger.Debug("sql", "cmd", "execute", "alias", s.alias, "stmt_id", binary.LittleEndian.Uint32(payload[:4]))
+		} else {
+			s.logger.Debug("sql", "cmd", "execute", "alias", s.alias)
+		}
 	}
 	if cmd == mysql.COM_QUERY || cmd == mysql.COM_STMT_PREPARE {
 		var err error
@@ -141,6 +216,7 @@ func (s *session) command(data []byte) error {
 		switch data[0] {
 		case mysql.COM_QUERY, mysql.COM_STMT_PREPARE:
 			if !readOnlyStatementAllowed(payload) {
+				s.logSQL(slog.LevelWarn, "statement blocked by read_only", "", payload)
 				return s.front.WriteValue(mysql.NewDefaultError(mysql.ER_OPTION_PREVENTS_STATEMENT, "--read-only"))
 			}
 		}

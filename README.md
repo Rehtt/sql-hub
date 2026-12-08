@@ -25,6 +25,21 @@ mysql -h 127.0.0.1 -P 3306 -u gateway -p -D A
 
 同一个 SSH 代理配置名下的映射共享一个 SSH Client，每个客户端后端会话使用独立的 SSH TCP channel，因此目标地址、目标数据库、登录账号、事务和预处理语句仍各自隔离。所有使用该 SSH 配置的后端会话关闭后，网关默认等待 5 分钟再关闭 SSH Client。可通过顶层 `ssh_idle_timeout` 使用 Go duration 格式调整等待时间，例如 `30s` 或 `10m`。配置必须是正值。SOCKS5 连接按后端会话单独建立。
 
+## 日志
+
+日志以 `key=value` 文本格式输出到 stderr。`-log-level` 设置最低输出等级，可选 `debug`、`info`、`warn`、`error`，默认 `info`。
+
+- `info`：网关启动、客户端连接和断开。断开日志带用户名、映射别名、会话时长和断开原因。
+- `warn`：客户端握手或认证失败、连接后端映射失败、只读映射拦截的语句。
+- `error`：会话异常中止。
+- `debug`：客户端发送的 SQL 语句，包括普通查询、预处理语句和选库。执行预处理语句时只记录语句 ID，不记录参数。超过 4096 字节的 SQL 会被截断并标记 `truncated=true`。
+
+SQL 日志可能包含明文密码等敏感内容，例如 `CREATE USER ... IDENTIFIED BY`。生产环境开启 `debug` 前请确认日志的存放和访问权限。
+
+```sh
+go run . -config config.yaml -log-level debug
+```
+
 ## 验证
 
 `go test ./...` 运行协议和 SSH 路由测试。已安装 MariaDB 的 Linux 环境可以运行以下测试，使用临时数据目录和随机端口验证事务、预处理语句和会话隔离。
